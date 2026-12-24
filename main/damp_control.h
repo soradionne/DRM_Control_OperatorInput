@@ -8,21 +8,19 @@
  *        Within tol_in of the target the command is 0, and the velocity loop
  *        holds the load there. It starts correcting again beyond resume_in.
  *
- * CYCLE: the operator flicks at one extreme of the swing. Fixed at the flick:
- *            T  = 2 pi sqrt(L / g)              L = line length + rig_in
- *            stroke = stroke_want_in, less if the line would pass max_in
- *            move   = shortest time that covers it at max accel: a triangle,
- *                     or a flat-topped one if it would pass max_in_s
- *        If move would exceed T/4, it is held at T/4 and the stroke shrinks to
- *        what accel and max_in_s can cover in that time.
- *        The timing follows the MEASURED length: every step adds
- *        sqrt(g / L now) * dt to the swing phase, which is 0 at the flick.
- *            pay out, centered on phase pi/2    at the bottom (high tension)
- *            reel in, centered on phase pi      at the other extreme (low tension)
- *        then back to HOLD on the same target, which trims what is left.
- *        The reel-in never starts before the pay-out is over.
- *        A flick at that other extreme, while the line is still reeling in, is
- *        kept and starts the next cycle, so every extreme can be used.
+ * CYCLE: one flick at an extreme of the swing gives one retract and one deploy,
+ *        then the winch stops. T is one full swing, 2 pi sqrt(length / g):
+ *
+ *            0 T            flick, at an extreme. Wait
+ *            0.35 - 0.62 T  retract, through the opposite extreme (line pull is low)
+ *            0.62 - 0.90 T  deploy, through the bottom (line pull is high)
+ *            1 T            back at the extreme of the flick: flick again
+ *
+ *        The retract is ended by the clock, the deploy by the line being back at
+ *        the target. So a slow winch moves less line, but still returns to the
+ *        same length.
+ *        A flick is ignored until the deploy starts. One during the deploy starts
+ *        the next cycle, and the line finishes its way back during the wait.
  *
  * Call everything from one task.
  */
@@ -34,6 +32,10 @@
 extern "C" {
 #endif
 
+/* Cycle timing as fractions of T, from the swing simulator. */
+#define DAMP_RETRACT_AT 0.35f
+#define DAMP_DEPLOY_AT  0.62f
+
 typedef struct {
     float max_in_s;       /* no speed command is ever above this */
     float kp;             /* hold: in/s per inch of length error */
@@ -42,8 +44,7 @@ typedef struct {
     float resume_in;      /* hold: start correcting again (> tol_in) */
     float leash_in;       /* the stick can't push the target further than this from the line */
     float min_in, max_in; /* target limits */
-    float accel_in_s2;    /* cycle: max line acceleration. Keep below g or the line goes slack */
-    float stroke_want_in; /* cycle: line to pay out and reel back in */
+    float accel_in_s2;    /* cycle: line acceleration. The caller ramps the speed command at this */
     float cycle_min_in;   /* cycle: refuse below this line length */
     float rig_in;         /* cycle: fixed towline length that the line counter does not see */
 } damp_cfg_t;
@@ -55,17 +56,9 @@ typedef struct {
 
     bool cycling;
     float t_s;            /* since the flick */
-    float period_s;       /* T at the flick, for the log */
-    float phase;          /* swing since the flick, rad */
-    float move_s;         /* duration of each move */
-    float payout_at_s;    /* start of the pay-out, < 0 until it starts */
-    float reel_at_s;      /* start of the reel-in, < 0 until it starts */
-    float stroke_in;      /* what each move covers */
-    bool stroke_cut;      /* accel or max_in_s can't cover the wanted stroke in T/4 */
-
-    bool queued;          /* flicked again during the reel-in: another cycle follows */
-    float queue_phase;    /* swing since that flick, rad */
-    float g_in_s2;        /* at the last flick */
+    float period_s;       /* T */
+    float retract_s;      /* when to start retracting */
+    float turn_s;         /* when to start slowing down, to turn around at DAMP_DEPLOY_AT */
 } damp_t;
 
 void damp_init(damp_t *d, const damp_cfg_t *cfg);
@@ -74,8 +67,8 @@ void damp_init(damp_t *d, const damp_cfg_t *cfg);
 void damp_capture(damp_t *d, float len_in);
 
 /* The operator's flick. g_in_s2: gravity the payload feels. Returns false if the
- * line is too short, or at max_in, or a cycle is running that isn't reeling in yet. */
-bool damp_flick(damp_t *d, float len_in, float g_in_s2);
+ * line is too short, or a cycle is running that isn't deploying yet. */
+bool damp_flick(damp_t *d, float g_in_s2);
 
 /* One control step: the speed command, in/s. can_retract / can_payout = false
  * keeps the target from building up on the blocked side. stick_in_s is ignored

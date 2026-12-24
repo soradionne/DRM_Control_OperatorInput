@@ -6,10 +6,9 @@
 #include <math.h>
 #include <string.h>
 
+#include "velocity_control.h"
+
 #define PI 3.1415927f
-#ifndef MOVE_MAX_FRAC
-#define MOVE_MAX_FRAC 0.25f /* longest move, as a fraction of T: more would overlap */
-#endif
 
 static inline float clampf(float v, float lo, float hi)
 {
@@ -25,102 +24,41 @@ void damp_init(damp_t *d, const damp_cfg_t *cfg)
 void damp_capture(damp_t *d, float len_in)
 {
     d->cycling = false;
-    d->queued = false;
     d->settled = true;
     d->target_in = clampf(len_in, d->cfg.min_in, d->cfg.max_in);
 }
 
-/* Swing rate in rad/s with this much line out. */
-static float swing_rate(const damp_t *d, float len_in)
+bool damp_flick(damp_t *d, float g_in_s2)
 {
-    return sqrtf(d->g_in_s2 / fmaxf(len_in + d->cfg.rig_in, 1.0f));
-}
-
-/* Start a cycle on line length len_in, phase rad after the flick. */
-static bool cycle_start(damp_t *d, float len_in, float phase)
-{
-    const float a = d->cfg.accel_in_s2, vm = d->cfg.max_in_s;
-    const float swing_in = len_in + d->cfg.rig_in; /* what actually swings */
-    d->stroke_in = fminf(d->cfg.stroke_want_in, d->cfg.max_in - len_in);
-    if (len_in < d->cfg.cycle_min_in || d->stroke_in <= 0.0f) {
+    if (g_in_s2 <= 0.0f || d->target_in < d->cfg.cycle_min_in || (d->cycling && d->t_s < d->turn_s)) {
         return false;
     }
-    d->period_s = 2.0f * PI * sqrtf(swing_in / d->g_in_s2);
-    d->move_s = d->stroke_in <= vm * vm / a ? 2.0f * sqrtf(d->stroke_in / a) : d->stroke_in / vm + vm / a;
-    const float longest = d->period_s * MOVE_MAX_FRAC;
-    d->stroke_cut = d->move_s > longest;
-    if (d->stroke_cut) {
-        d->move_s = longest;
-        d->stroke_in = 0.5f * a * longest <= vm ? 0.25f * a * longest * longest : vm * (longest - vm / a);
-    }
+    d->period_s = 2.0f * PI * sqrtf((d->target_in + d->cfg.rig_in) / g_in_s2);
+    d->retract_s = DAMP_RETRACT_AT * d->period_s;
+    /* Slowing down takes as long as speeding up, at most half of the retract. */
+    const float deploy_s = DAMP_DEPLOY_AT * d->period_s;
+    d->turn_s = deploy_s - fminf(d->cfg.max_in_s / d->cfg.accel_in_s2, 0.5f * (deploy_s - d->retract_s));
     d->t_s = 0.0f;
-    d->phase = phase;
-    d->payout_at_s = -1.0f;
-    d->reel_at_s = -1.0f;
-    d->queued = false;
     d->cycling = true;
     return true;
-}
-
-bool damp_flick(damp_t *d, float len_in, float g_in_s2)
-{
-    if (g_in_s2 <= 0.0f) {
-        return false;
-    }
-    if (d->cycling) {
-        if (d->queued || d->reel_at_s < 0.0f) {
-            return false;
-        }
-        d->g_in_s2 = g_in_s2;
-        d->queue_phase = 0.0f;
-        d->queued = true;
-        return true;
-    }
-    d->g_in_s2 = g_in_s2;
-    return cycle_start(d, len_in, 0.0f);
-}
-
-/* Start time of a move whose middle should fall on phase `mid`, or < 0 if it is
- * not time yet. avg_in: average line length over the first half of the move. */
-static float move_start(const damp_t *d, float mid, float avg_in, float dt_s)
-{
-    const float rate = swing_rate(d, avg_in);
-    const float late_s = (d->phase - mid) / rate + 0.5f * d->move_s;
-    return late_s < 0.0f ? -1.0f : d->t_s - fminf(late_s, dt_s); /* never start partway up the ramp */
-}
-
-/* Ramps up and down at accel, topped at max_in_s. Starts at t = 0, lasts move_s. */
-static float spike(const damp_t *d, float t)
-{
-    if (t <= 0.0f || t >= d->move_s) {
-        return 0.0f;
-    }
-    return fminf(d->cfg.accel_in_s2 * fminf(t, d->move_s - t), d->cfg.max_in_s);
 }
 
 float damp_step(damp_t *d, float len_in, float stick_in_s, bool can_retract, bool can_payout,
                 float dt_s)
 {
     if (d->cycling) {
-        const float dphase = swing_rate(d, len_in) * dt_s;
         d->t_s += dt_s;
-        d->phase += dphase;
-        d->queue_phase += dphase;
-        if (d->reel_at_s >= 0.0f && d->t_s >= d->reel_at_s + d->move_s) {
-            d->cycling = d->queued && cycle_start(d, d->target_in, d->queue_phase);
+        if (d->t_s >= d->retract_s && d->t_s < d->turn_s) {
+            return -d->cfg.max_in_s;
         }
-        if (d->cycling) {
-            /* In its first half a move shifts the line by a fifth of the stroke on average. */
-            const float shift = 0.2f * d->stroke_in;
-            if (d->payout_at_s < 0.0f) {
-                d->payout_at_s = move_start(d, 0.5f * PI, len_in + shift, dt_s);
-            } else if (d->reel_at_s < 0.0f && d->t_s >= d->payout_at_s + d->move_s) {
-                d->reel_at_s = move_start(d, PI, len_in - shift, dt_s);
-            }
-            return (d->payout_at_s < 0.0f ? 0.0f : spike(d, d->t_s - d->payout_at_s)) -
-                   (d->reel_at_s < 0.0f ? 0.0f : spike(d, d->t_s - d->reel_at_s));
+        if (d->target_in - len_in > d->cfg.resume_in) {
+            /* Deploy, slowing down in time to stop at the target. */
+            return vel_limit_to_range(d->cfg.max_in_s, len_in, d->cfg.min_in, d->target_in, d->cfg.accel_in_s2);
         }
-        d->settled = false; /* trim back to the target */
+        if (d->t_s >= d->turn_s) {
+            d->cycling = false; /* back at the target: hold it */
+        }
+        stick_in_s = 0.0f;
     }
 
     /* The stick moves the target, but never far from the line or into a block. */

@@ -28,15 +28,14 @@
  *   target = line length when the mode starts running, so it never runs off
  *   the stick moves the target at up to WINCH_MAX_IN_S
  *   slows down and stops at 0 and VEL_LEN_MAX_IN (11 ft)
- *   damp flick at the EXTREME of the swing -> one damping cycle:
- *            pay out as the payload passes the bottom (timed from the
- *            measured length), reel back in at
- *            the other extreme, then hold the same target. A flick at that other
- *            extreme starts the next cycle, so up to one flick per extreme.
- *            The line gets LONGER than the target by the stroke in between.
- *            DAMP_STROKE_IN if it fits in T/4, at DAMP_ACCEL_IN_S2.
- *   a flick is ignored while the endstop is pressed or the line is still paying out
- *   endstop or stall during a cycle -> cycle cancelled, hold there
+ *   damp flick at an EXTREME of the swing -> one damping cycle (damp_control.h):
+ *            wait, retract through the opposite extreme, deploy back to the
+ *            target through the bottom, stop. Flick again at the same extreme,
+ *            so one flick per full swing.
+ *   a flick is ignored until the previous cycle is deploying
+ *   the stick is ignored during a cycle. Another button or disarming cancels it
+ *   endstop during a cycle -> stops retracting, still deploys back to the target
+ *   stall during a cycle   -> motor off, hold fault
  *
  * All modes:
  *   endstop pressed           -> no reeling in (except the bump)
@@ -134,10 +133,8 @@
 #define HOLD_TOL_IN       0.10f      /* this close: stop correcting, just hold */
 #define HOLD_RESUME_IN    0.25f      /* this far off: correct again */
 #define HOLD_LEASH_IN     6.0f       /* the stick can't run the target further ahead than this */
-#define DAMP_ACCEL_IN_S2  (0.5f * 386.09f) /* max line acceleration of a damping stroke: 0.5 g */
+#define DAMP_ACCEL_IN_S2  (0.5f * 386.09f) /* line acceleration of a damping cycle: 0.5 g */
 #define RIGGING_IN        7.09f      /* towline outside when zeroed: 18 cm of rigging */
-#define DAMP_STROKE_IN    18.0f      /* line paid out and reeled back in: 1.5 ft. Less if that does
-                                      * not fit in T/4 at DAMP_ACCEL and WINCH_MAX */
 #define DAMP_MIN_LEN_IN   12.0f      /* ignore flicks with less line out than this */
 /* TODO: replace with the G the payload actually feels (turns shorten the period).
  * It is only read at the flick, so a measured value can go straight in its place. */
@@ -448,7 +445,6 @@ void app_main(void)
         .min_in = VEL_LEN_MIN_IN,
         .max_in = VEL_LEN_MAX_IN,
         .accel_in_s2 = DAMP_ACCEL_IN_S2,
-        .stroke_want_in = DAMP_STROKE_IN,
         .cycle_min_in = DAMP_MIN_LEN_IN,
         .rig_in = RIGGING_IN,
     };
@@ -468,7 +464,7 @@ void app_main(void)
     bool flick_prev = true;     /* the switch must be seen low before the first flick counts */
     bool zeroed = false;        /* zeroed, and the count still valid */
     bool hold_running = false;  /* hold mode ran the motor on the previous pass */
-    float longest_in = 0.0f;    /* longest line during a damping cycle, for the log */
+    float shortest_in = 0.0f;   /* shortest line during a damping cycle, for the log */
     bool wait_center = true;    /* the stick does nothing until it has been centered */
     winch_mode_t mode_prev = MODE_LOCKED;
 
@@ -591,35 +587,28 @@ void app_main(void)
         float out_pct = 0.0f;
         if (hold_now) {
             if (flick) {
-                const bool repeat = damp.cycling;
-                if (!endstop && !vel.fault && damp_flick(&damp, len, DAMP_G_IN_S2)) {
-                    longest_in = repeat ? longest_in : len;
-                    ESP_LOGI(TAG, "DAMP: line %.1f in, T %.2f s, stroke %.1f in, %.2f s per move%s", len_in,
-                             (double)damp.period_s, (double)damp.stroke_in, (double)damp.move_s,
-                             damp.stroke_cut ? " (stroke cut: speed or acceleration limit)" : "");
+                if (!vel.fault && damp_flick(&damp, DAMP_G_IN_S2)) {
+                    shortest_in = len;
+                    ESP_LOGI(TAG, "DAMP: line %.1f in, T %.2f s", len_in, (double)damp.period_s);
                 } else {
-                    ESP_LOGW(TAG, "DAMP ignored: endstop, fault, line too short or at its limit, or still paying out");
+                    ESP_LOGW(TAG, "DAMP ignored: fault, line too short, or last cycle not deploying yet");
                 }
             }
-            if (damp.cycling && (endstop || vel.fault)) {
+            if (damp.cycling && vel.fault) {
                 damp_capture(&damp, len);
-                ESP_LOGW(TAG, "DAMP cancelled: endstop or fault. Holding %.1f in", len_in);
+                ESP_LOGW(TAG, "DAMP cancelled: fault");
             }
             const bool was_cycling = damp.cycling;
             float cmd = damp_step(&damp, len, stick_to_speed(stick), !endstop, true, dt);
             if (was_cycling) {
-                longest_in = len > longest_in ? len : longest_in;
+                shortest_in = len < shortest_in ? len : shortest_in;
                 if (!damp.cycling) {
-                    ESP_LOGI(TAG, "DAMP done: paid out %.1f of %.1f in, middle of pay-out %.2f s, of reel-in %.2f s, "
-                             "now %+.1f in from target",
-                             (double)(longest_in - damp.target_in), (double)damp.stroke_in,
-                             (double)(damp.payout_at_s + 0.5f * damp.move_s),
-                             (double)(damp.reel_at_s + 0.5f * damp.move_s),
-                             len_in - (double)damp.target_in);
+                    ESP_LOGI(TAG, "DAMP done: retracted %.1f in, back after %.2f s = %.2f T",
+                             (double)(damp.target_in - shortest_in), (double)damp.t_s,
+                             (double)(damp.t_s / damp.period_s));
                 }
             }
-            /* The profile is its own ramp: let the velocity loop follow it. */
-            vel.cfg.accel_in_s2 = damp.cycling ? 2.0f * DAMP_ACCEL_IN_S2 : VEL_ACCEL_IN_S2;
+            vel.cfg.accel_in_s2 = damp.cycling ? DAMP_ACCEL_IN_S2 : VEL_ACCEL_IN_S2;
             cmd = vel_limit_to_range(cmd, len_in, VEL_LEN_MIN_IN, VEL_LEN_MAX_IN,
                                      damp.cycling ? DAMP_ACCEL_IN_S2 : VEL_DECEL_IN_S2);
             const bool was_fault = vel.fault;
